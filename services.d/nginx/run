@@ -1,4 +1,57 @@
 #!/usr/bin/with-contenv bash
+if [ "x$NGINX_RESOLVERS" == "x" ]; then
+    NGINX_RESOLVERS="$(
+        awk '$1 == "nameserver" {
+            if ($2 ~ /:/ && $2 !~ /^\[/) {
+                print "[" $2 "]"
+            } else {
+                print $2
+            }
+        }' /etc/resolv.conf | xargs
+    )"
+fi
+
+export NGINX_RESOLVERS="${NGINX_RESOLVERS:-127.0.0.11}"
+export NGINX_RESOLVER_VALID="${NGINX_RESOLVER_VALID:-30s}"
+export NGINX_RESOLVER_TIMEOUT="${NGINX_RESOLVER_TIMEOUT:-5s}"
+export NGINX_UPSTREAM_ZONE_SIZE="${NGINX_UPSTREAM_ZONE_SIZE:-64k}"
+export NGINX_UPSTREAM_RESOLVE="${NGINX_UPSTREAM_RESOLVE:-auto}"
+export NGINX_OCSP_RESOLVERS="${NGINX_OCSP_RESOLVERS:-$NGINX_RESOLVERS}"
+export NGINX_OCSP_RESOLVER_VALID="${NGINX_OCSP_RESOLVER_VALID:-300s}"
+export NGINX_OCSP_RESOLVER_TIMEOUT="${NGINX_OCSP_RESOLVER_TIMEOUT:-5s}"
+
+if [ "$NGINX_UPSTREAM_RESOLVE" == "auto" ]; then
+    if echo " $NGINX_RESOLVERS " | grep -q ' 127\.0\.0\.11 '; then
+        NGINX_UPSTREAM_RESOLVE="on"
+    else
+        NGINX_UPSTREAM_RESOLVE="off"
+    fi
+fi
+
+echo '' > /etc/nginx/upstream_resolver.conf
+
+if [ "$NGINX_UPSTREAM_RESOLVE" == "on" ]; then
+    {
+        echo "resolver ${NGINX_RESOLVERS} valid=${NGINX_RESOLVER_VALID} ipv6=off;"
+        echo "resolver_timeout ${NGINX_RESOLVER_TIMEOUT};"
+    } > /etc/nginx/upstream_resolver.conf
+    export NGINX_UPSTREAM_RESOLVE_SUFFIX=" resolve"
+else
+    export NGINX_UPSTREAM_RESOLVE_SUFFIX=""
+fi
+
+echo '' > /etc/nginx/ocsp_stapling.conf
+
+if [ "$OCSP_STAPLING" == "on" ]; then
+    {
+        echo "ssl_stapling on;"
+        echo "ssl_stapling_verify on;"
+        echo "ssl_trusted_certificate /etc/letsencrypt/fullchain-copy.pem;"
+        echo "resolver ${NGINX_OCSP_RESOLVERS} valid=${NGINX_OCSP_RESOLVER_VALID};"
+        echo "resolver_timeout ${NGINX_OCSP_RESOLVER_TIMEOUT};"
+    } > /etc/nginx/ocsp_stapling.conf
+fi
+
 /usr/local/bin/ep -v /etc/nginx/conf.d/*
 
 if [ "$DO_AUTH" == "required" ]; then
@@ -40,7 +93,7 @@ if [ "$SET_REAL_IP_FROM_CLOUDFLARE" == "yes" ]; then
     cat /etc/nginx/cloudflare.conf >> /etc/nginx/trusted_proxies.conf
 fi
 
-if [ "$SET_REAL_IP_FROM" != "x" ]; then
+if [ "x$SET_REAL_IP_FROM" != "x" ]; then
     SET_REAL_IP_FROM_EXPANDED=""
     for ip in $SET_REAL_IP_FROM; do
         SET_REAL_IP_FROM_EXPANDED="$SET_REAL_IP_FROM_EXPANDED set_real_ip_from ${ip};"
@@ -52,6 +105,16 @@ if [ "$HSTS_HEADER" == "skip" ]; then
     echo "" > /etc/nginx/hsts.conf
 elif [ "x$HSTS_HEADER" != "x" ]; then
     echo add_header Strict-Transport-Security \"${HSTS_HEADER}\" always\; > /etc/nginx/hsts.conf
+fi
+
+echo '' > /etc/nginx/extra_headers.conf
+
+if [ "x$CSP_HEADER" != "x" ]; then
+    echo add_header Content-Security-Policy \"${CSP_HEADER}\" always\; >> /etc/nginx/extra_headers.conf
+fi
+
+if [ "x$PERMISSIONS_POLICY_HEADER" != "x" ]; then
+    echo add_header Permissions-Policy \"${PERMISSIONS_POLICY_HEADER}\" always\; >> /etc/nginx/extra_headers.conf
 fi
 
 echo '' > /etc/nginx/request_size.conf

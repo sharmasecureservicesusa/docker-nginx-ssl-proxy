@@ -14,30 +14,87 @@ Certificates from Let's Encrypt are issued with a 90 day expiration. This image 
 
 Prior versions of this image used simp_le. It has been changed to use certbot due to reliability issues with simp_le.
 
+## Optional: Certificate Key, Chain, and Profile
+
+By default, this image requests RSA certificates for compatibility with prior versions of this image and with older TLS clients. To request an ECDSA certificate instead, set:
+
+    CERTBOT_KEY_TYPE: ecdsa
+
+The following environment variables control Certbot certificate issuance:
+
+   * `CERTBOT_KEY_TYPE` - Certificate key type to request. Supported values are `rsa` and `ecdsa`. Defaults to `rsa`.
+   * `CERTBOT_RSA_KEY_SIZE` - RSA key size used when `CERTBOT_KEY_TYPE` is `rsa`. Defaults to `2048`.
+   * `CERTBOT_ELLIPTIC_CURVE` - ECDSA curve used when `CERTBOT_KEY_TYPE` is `ecdsa`. Defaults to `secp256r1`.
+   * `CERTBOT_PREFERRED_CHAIN` - Optional Certbot preferred chain subject common name, passed to `--preferred-chain`.
+   * `CERTBOT_PREFERRED_PROFILE` - Optional ACME profile name, passed to `--preferred-profile`.
+
+Let's Encrypt issues ECDSA subscriber certificates from ECDSA intermediates and RSA subscriber certificates from RSA intermediates. Leaving `CERTBOT_PREFERRED_CHAIN` unset uses Let's Encrypt's default chain, which is usually the safest compatibility choice. Prefer setting `CERTBOT_PREFERRED_CHAIN` only when you have verified that your clients trust the requested chain.
+
+This image serves a single certificate/key pair. It does not request or serve simultaneous RSA and ECDSA certificates.
+
+Changing certificate options for an existing `/etc/letsencrypt` volume may not replace an unexpired certificate immediately because the renewal loop uses `--keep-until-expiring`. The new settings will apply when Certbot next renews or reissues the lineage. To force an immediate migration, run a one-time forced renewal inside the container with the same domains and desired Certbot options; do not configure forced renewal permanently in the service loop, because repeated forced issuance can hit Let's Encrypt rate limits.
+
 ## WARNING - HSTS Strict-Transport-Security Header
 
 This image's default configuration includes a `Strict-Transport-Security` header with expiry set to 1 year. Visitors' browsers will cache this header and will refuse to connect except over SSL. Eventually, you may wish to have your domain included in browser [HSTS Preload](https://hstspreload.appspot.com/) lists.
 
 This header can be customized with the `HSTS_HEADER` variable. If set to `skip`, no HSTS header will be used. If set to any other value, the value of the `HSTS_HEADER` variable will be used as the header's value. e.g. to prepare for HSTS preload, you could set `HSTS_HEADER` to `max-age=31536000; includeSubDomains; preload`.
 
-## Example Use (via docker-compose)
+## Example Use (via Docker Compose)
 
-Create a docker-compose.yml file as follows:
+Create a `compose.yaml` file as follows:
 
-    nginx-ssl-proxy:
-      image: danieldent/nginx-ssl-proxy
-      restart: always
-      environment:
-        UPSTREAM: 127.0.0.1:8080
-        SERVERNAME: test.example.com
-        EXTRANAMES: www.test.example.com,test2.example.com
-      ports:
-        - "80:80"
-        - "443:443"
-      volumes:
-        - "/etc/letsencrypt"
+    services:
+      app:
+        image: nginx:stable
+        expose:
+          - "80"
 
-Then simply `docker-compose up`.
+      nginx-ssl-proxy:
+        image: danieldent/nginx-ssl-proxy
+        restart: always
+        environment:
+          UPSTREAM: app:80
+          SERVERNAME: test.example.com
+          EXTRANAMES: www.test.example.com,test2.example.com
+        ports:
+          - "80:80"
+          - "443:443"
+        volumes:
+          - letsencrypt:/etc/letsencrypt
+
+    volumes:
+      letsencrypt:
+
+Then simply `docker compose up`.
+
+## Optional: Upstream DNS Re-resolution
+
+The proxy can use nginx dynamic upstream DNS resolution. This is useful when `UPSTREAM` is a Docker or Compose service name whose container IP can change after a recreate.
+
+By default, this is enabled automatically when the container is using Docker's embedded DNS server at `127.0.0.11`, which is typical on Docker user-defined networks, including the default network created by modern Compose. Otherwise, the image keeps nginx's traditional startup-time upstream lookup behavior so names supplied through `/etc/hosts` continue to work.
+
+The following environment variables can be used to tune this behavior:
+
+   * `NGINX_UPSTREAM_RESOLVE` - Controls dynamic upstream DNS re-resolution. Defaults to `auto`. Set to `on` to force dynamic re-resolution, or `off` to force nginx's startup-time lookup behavior.
+   * `NGINX_RESOLVERS` - Space-separated DNS resolvers for nginx to use when re-resolving `UPSTREAM`. If unset, nameservers are read from `/etc/resolv.conf`, falling back to `127.0.0.11`.
+   * `NGINX_RESOLVER_VALID` - How long nginx should consider DNS answers valid. Defaults to `30s`.
+   * `NGINX_RESOLVER_TIMEOUT` - DNS lookup timeout. Defaults to `5s`.
+   * `NGINX_UPSTREAM_ZONE_SIZE` - Shared memory zone size required by nginx for dynamic upstream resolution. Defaults to `64k`.
+
+Existing upstream connections are not forcibly moved when DNS changes. New upstream connections use the refreshed address after nginx re-resolves the name.
+
+## Optional: OCSP Stapling
+
+OCSP stapling is disabled by default. Let's Encrypt turned off its OCSP service in August 2025 and no longer includes OCSP URLs in its certificates, so enabling stapling does not help the default Let's Encrypt certificate flow.
+
+If you use a custom certificate from a CA that still provides OCSP, or a certificate with OCSP Must-Staple, set `OCSP_STAPLING` to `on`.
+
+The following environment variables can be used to tune OCSP DNS behavior when stapling is enabled:
+
+   * `NGINX_OCSP_RESOLVERS` - Space-separated DNS resolvers for OCSP stapling checks. If unset, this uses `NGINX_RESOLVERS`.
+   * `NGINX_OCSP_RESOLVER_VALID` - How long nginx should consider OCSP DNS answers valid. Defaults to `300s`.
+   * `NGINX_OCSP_RESOLVER_TIMEOUT` - OCSP DNS lookup timeout. Defaults to `5s`.
 
 ## Optional: Enable Simple Authentication
 
@@ -90,11 +147,31 @@ Example `Dockerfile`:
 
 ## SSL Settings
 
-Reasonable defaults have been chosen for SSL cipher suites using [Mozilla's Recommendations](https://wiki.mozilla.org/Security/Server_Side_TLS). Very old browsers (such as IE6) will be unable to connect with the default settings.
+Reasonable defaults have been chosen using the [TLS Reference configurator](https://configurator.tlsref.org/) intermediate profile for nginx and OpenSSL. The default configuration enables TLS 1.2 and TLS 1.3, uses modern AEAD cipher suites for TLS 1.2, and allows clients to choose their preferred cipher from the configured list. Very old clients without TLS 1.2 support will be unable to connect with the default settings.
 
 ## Security Headers
 
-Reasonable defaults have been chosen with an eye towards a configuration which is more secure by default. See https://www.owasp.org/index.php/List_of_useful_HTTP_headers for more information on the headers used. These headers can be disabled by setting the `SECURITY_HEADERS` variable to `skip`. If your upstream server is itself sending these headers, setting the `SECURITY_HEADERS` variable will avoid the presence of multiple instances of these headers in responses.
+By default the proxy adds a conservative set of response security headers:
+
+   * `X-Content-Type-Options: nosniff`
+   * `X-Frame-Options: SAMEORIGIN`
+   * `Referrer-Policy: strict-origin-when-cross-origin`
+
+These can be disabled by setting the `SECURITY_HEADERS` variable to `skip`. See the [OWASP Secure Headers Project](https://owasp.org/www-project-secure-headers/) for background on these headers.
+
+Note that nginx *adds* these headers rather than replacing any sent by the upstream. If your upstream server already emits the same headers, responses will contain duplicate values, which browsers handle inconsistently. In that case either stop the upstream from sending them or set `SECURITY_HEADERS` to `skip` here.
+
+## Optional: Content-Security-Policy & Permissions-Policy
+
+A `Content-Security-Policy` is one of the strongest defenses against cross-site scripting and injection, but an effective policy is specific to the application being proxied, so none is sent by default. Set the `CSP_HEADER` variable to have the proxy add a `Content-Security-Policy` header, e.g.:
+
+    CSP_HEADER: "default-src 'self'; img-src 'self' data:; object-src 'none'"
+
+Similarly, set `PERMISSIONS_POLICY_HEADER` to add a `Permissions-Policy` header controlling access to browser features, e.g.:
+
+    PERMISSIONS_POLICY_HEADER: "geolocation=(), camera=(), microphone=()"
+
+Both are unset by default and are independent of the `SECURITY_HEADERS` variable. As with the other security headers, these are added to (not merged with) any header of the same name sent by the upstream.
 
 ## Dependencies
 
